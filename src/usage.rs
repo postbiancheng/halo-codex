@@ -1,21 +1,17 @@
 //! Codex subscription allowance and purchased credit reporting.
 //! Report normalization adapted from Agent2API v3.5.1, AGPL-3.0-only.
 
-use super::{auth, config, PROVIDER};
+use super::{
+    auth,
+    client::{self, Login, Surface},
+    PROVIDER,
+};
 use agent2api_wasm_sdk::{self as sdk, http, json, Error, Result, Value};
 
-fn headers(access: &str, account: &str) -> Value {
-    let originator =
-        config::originator(false).unwrap_or_else(|_| config::DEFAULT_ORIGINATOR.into());
-    let user_agent = config::user_agent(false)
-        .unwrap_or_else(|_| format!("codex_cli_rs/{}", config::DEFAULT_CLIENT_VERSION));
-    json!({
-        "Authorization": format!("Bearer {access}"),
-        "ChatGPT-Account-Id": account,
-        "originator": originator,
-        "User-Agent": user_agent,
-        "Accept": "application/json",
-    })
+fn headers(token: &str, account: &str) -> Value {
+    let mut headers = client::headers_lenient(Login { token, account }, Surface::Backend);
+    headers["Accept"] = json!("application/json");
+    headers
 }
 
 fn absolute_time(value: &Value) -> Option<i64> {
@@ -36,7 +32,7 @@ fn absolute_time(value: &Value) -> Option<i64> {
 
 /// ChatGPT Plus/Pro subscription end time from `/subscriptions` (not present on `/wham/usage`).
 fn subscription_info(access: &str, account: &str) -> Option<Value> {
-    let url = format!("https://chatgpt.com/backend-api/subscriptions?account_id={account}");
+    let url = format!("{}?account_id={account}", client::SUBSCRIPTIONS_URL);
     let report = http::open("GET", &url, headers(access, account), None)
         .ok()?
         .json()
@@ -110,13 +106,7 @@ pub fn query() -> Result<Value> {
     let account = credentials["accountId"]
         .as_str()
         .ok_or_else(|| Error::http(401, "Codex 凭据缺少账号标识"))?;
-    let report = http::open(
-        "GET",
-        "https://chatgpt.com/backend-api/wham/usage",
-        headers(access, account),
-        None,
-    )?
-    .json()?;
+    let report = http::open("GET", client::USAGE_URL, headers(access, account), None)?.json()?;
     let subscription = subscription_info(access, account);
     let current = sdk::account()?;
     if current["secret"]["accessToken"] != credentials["accessToken"]

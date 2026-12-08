@@ -1,5 +1,6 @@
 //! Codex / ChatGPT upstream error classification for the Agent2API host.
 
+use super::codes;
 use agent2api_wasm_sdk::{self as sdk, json, Value};
 
 fn message(body: &Value) -> String {
@@ -104,7 +105,7 @@ pub fn classify(status: u16, body: &Value) -> Value {
                 | "invalid_api_key"
                 | "authentication_error"
                 | "token_expired"
-                | "codex_login_required"
+                | codes::LOGIN_REQUIRED
         )
         || lower.contains("login") && lower.contains("expir")
         || lower.contains("unauthorized")

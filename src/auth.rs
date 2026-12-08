@@ -1,3 +1,4 @@
+use super::account;
 use agent2api_wasm_sdk::{
     self as sdk, http, json, login,
     state::{self, Scope},
@@ -159,7 +160,7 @@ pub fn poll() -> Result<Value> {
     if !(200..300).contains(&status) {
         return Err(auth_http_error(status, "换取 Codex 登录凭据失败", &body));
     }
-    Ok(login::done(super::normalized(from_tokens(&body, None)?)))
+    Ok(login::done(account::normalized(from_tokens(&body, None)?)))
 }
 
 pub fn cancel() -> Result<Value> {
@@ -172,7 +173,7 @@ fn from_tokens(tokens: &Value, old: Option<&Value>) -> Result<Value> {
     let access = tokens["access_token"]
         .as_str()
         .ok_or_else(|| Error::http(502, "Codex 未返回访问凭据"))?;
-    let mut secret = super::normalize_access(access)?;
+    let mut secret = account::normalize_access(access)?;
     let refresh = tokens["refresh_token"]
         .as_str()
         .filter(|v| !v.is_empty())
@@ -249,7 +250,7 @@ pub fn credentials(force: bool) -> Result<Value> {
     }
     let saved = sdk::host(
         "account.update",
-        json!({"expect":current,"secret":new,"public":super::public(&new)}),
+        json!({"expect":current,"secret":new,"public":account::public(&new)}),
     )?;
     if saved["updated"] != true {
         return Err(Error::http(409, "保存 Codex 续期凭据失败"));

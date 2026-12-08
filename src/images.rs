@@ -1,6 +1,10 @@
 //! Codex native image generation / edits via `/codex/images/*`.
 
-use super::{auth, config, errors, PROVIDER};
+use super::{
+    auth,
+    client::{self, Surface},
+    codes, errors, PROVIDER,
+};
 use agent2api_wasm_sdk::{self as sdk, http, images::Resource, json, Error, Result, Value};
 use base64::Engine;
 
@@ -46,7 +50,7 @@ fn uncertain(message: &str) -> Error {
         502,
         format!("Codex 图片结果尚未确认：{message}；未自动重新提交，以免重复消耗额度"),
     )
-    .with_code("image_output_uncertain")
+    .with_code(codes::IMAGE_UNCERTAIN)
 }
 
 fn mime(bytes: &[u8]) -> Option<&'static str> {
@@ -62,32 +66,12 @@ fn mime(bytes: &[u8]) -> Option<&'static str> {
 }
 
 fn headers(secret: &Value) -> Result<Value> {
-    let token = secret["accessToken"]
-        .as_str()
-        .filter(|value| !value.is_empty())
-        .ok_or_else(|| Error::http(401, "Codex 登录已过期").with_code("codex_login_required"))?;
-    let account = secret["accountId"].as_str().unwrap_or_default();
-    if account.is_empty() || secret["expiresAt"].as_i64().unwrap_or(0) <= sdk::now() {
-        return Err(Error::http(401, "Codex 登录已过期").with_code("codex_login_required"));
-    }
-    let originator = config::originator(false)?;
-    let version = config::client_version()?;
-    let request_id = sdk::host("random.bytes", json!({"length":12}))?
-        .as_str()
-        .unwrap_or("img")
-        .replace('+', "-")
-        .replace('/', "_");
-    Ok(json!({
-        "Authorization": format!("Bearer {token}"),
-        "ChatGPT-Account-Id": account,
-        "chatgpt-account-id": account,
-        "originator": originator,
-        "User-Agent": config::user_agent(false)?,
-        "version": version,
-        "Accept": "application/json",
-        "Content-Type": "application/json",
-        "x-client-request-id": format!("img_{request_id}"),
-    }))
+    let mut headers = client::headers(client::login(secret)?, Surface::Backend)?;
+    let request_id = client::random_id(12)?;
+    headers["Accept"] = json!("application/json");
+    headers["Content-Type"] = json!("application/json");
+    headers["x-client-request-id"] = json!(format!("img_{request_id}"));
+    Ok(headers)
 }
 
 fn prompt(body: &Value) -> Result<String> {
@@ -200,7 +184,7 @@ fn image_error(status: u16, payload: &Value) -> Error {
         class["status"].as_u64().unwrap_or(status as u64) as u16,
         class["message"].as_str().unwrap_or("Codex 图片请求失败"),
     )
-    .with_code("codex_image_error")
+    .with_code(codes::IMAGE_ERROR)
     .with_reset(class["reset_at"].as_i64())
 }
 
@@ -251,9 +235,9 @@ pub fn generate(params: &Value, editing: bool) -> Result<Value> {
     }
     let path = if editing {
         outbound["images"] = json!(reference_urls(body)?);
-        "https://chatgpt.com/backend-api/codex/images/edits"
+        client::IMAGE_EDITS_URL
     } else {
-        "https://chatgpt.com/backend-api/codex/images/generations"
+        client::IMAGE_GENERATIONS_URL
     };
 
     let response = http::open("POST", path, headers(&secret)?, Some(&outbound))
@@ -284,7 +268,7 @@ mod tests {
         )
         .unwrap_err();
         assert_eq!(unauthorized.status, Some(401));
-        assert_eq!(unauthorized.code.as_deref(), Some("codex_image_error"));
+        assert_eq!(unauthorized.code.as_deref(), Some(codes::IMAGE_ERROR));
 
         let reset_at = sdk::now() / 1000 + 60;
         let body = serde_json::to_vec(&json!({

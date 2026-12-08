@@ -39,14 +39,15 @@ export AGENT2API_API_KEY=...   # 也可使用本机已配置的 Agent2API API ke
 - 推送 `main` 和提交 PR 会运行构建检查。发版前对齐 `Cargo.toml`、`Cargo.lock` 和 `pack.json` 的版本，确认候选包冒烟通过，再推送对应标签。
 
 ```bash
-git tag v0.2.10
-git push origin v0.2.10
+git tag v0.2.11
+git push origin v0.2.11
 ```
 
 发行工作流会先检查标签对应的提交，再上传 ZIP 与 `.sha256`。
 
 ## 版本摘要
 
+- **0.2.11**：按 halo-cursor 分层重构（ABI / 账号 / 请求翻译 / 纯流状态机 / 传输 / 诊断 / 错误码），统一上游请求头；仅正常完成写 `[DONE]`；请求 16 MiB（与宿主单次调用上限一致）、输出 8 MiB、单流 1 小时上限；新增 `diagnostics.recent`、`errors.codes` 管理动作与 SSE 诊断注释。架构见 [docs/architecture.md](docs/architecture.md)。
 - **0.2.10**：统一 Rust 1.100.0 和锁定构建；覆盖乱序工具事件、结束帧、凭据格式、模型上下文上限、空额度响应和图片地址校验。
 - **0.2.9**：收紧冒烟检查；修复流式错误、提前续期、原生 Responses 参数和图片错误状态；替换停止维护的时间依赖
 - **0.2.8**：修复嵌套 JWT `auth`/`profile` 解析；账号展示邮箱；冒烟用 Codex UA 便于客户端识别

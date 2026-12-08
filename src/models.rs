@@ -1,6 +1,6 @@
 //! Remote Codex model catalog with local fallback.
 
-use super::{auth, config, images, PROVIDER};
+use super::{auth, client, config, images, PROVIDER};
 use agent2api_wasm_sdk::{
     self as sdk, http, json,
     state::{self, Scope},
@@ -161,24 +161,14 @@ pub fn refresh(params: &Value) -> Result<Value> {
         .as_str()
         .ok_or_else(|| Error::http(401, "Codex 凭据缺少账号标识"))?;
     let client_version = config::client_version()?;
-    let originator = config::originator(false)?;
-    let url =
-        format!("https://chatgpt.com/backend-api/codex/models?client_version={client_version}");
-    let report = match http::open(
-        "GET",
-        &url,
-        json!({
-            "Authorization": format!("Bearer {access}"),
-            "ChatGPT-Account-Id": account_id,
-            "originator": originator,
-            "User-Agent": config::user_agent(false)?,
-            "version": client_version,
-            "Accept": "application/json",
-        }),
-        None,
-    )
-    .and_then(|response| response.json())
-    {
+    let url = format!("{}?client_version={client_version}", client::MODELS_URL);
+    let login = client::Login {
+        token: access,
+        account: account_id,
+    };
+    let mut headers = client::headers(login, client::Surface::Backend)?;
+    headers["Accept"] = json!("application/json");
+    let report = match http::open("GET", &url, headers, None).and_then(|response| response.json()) {
         Ok(value) => value,
         Err(error) => {
             return Ok(json!({
