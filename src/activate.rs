@@ -29,31 +29,23 @@ const WINDOW_MS: i64 = 18_000_000;
 const RETRY_MS: i64 = 5 * 60_000;
 
 /// 宿主 `tasks.list`：申报定时任务，默认关闭。
+///
+/// Always use `interval_ms` (never `times`) so the host maintenance UI does not
+/// show an editable wall-clock schedule that duplicates Halo Codex settings.
+/// Cycle alignment is enforced inside `run` from `autoActivateCycleAnchor`.
 pub fn tasks_list() -> Value {
-    let offset = config::ACTIVATE_UTC_OFFSET_MINUTES;
-    let anchor = config::auto_activate_cycle_anchor();
-    let points = cycle_times(&anchor);
-    let (times, interval_ms, label) =
-        if config::auto_activate_trigger() == config::ACTIVATE_TRIGGER_CYCLE {
-            (
-                Value::Array(points.iter().cloned().map(Value::String).collect()),
-                Value::Null,
-                format!("5 小时窗口自动激活（{}）", cycle_times_label(&points)),
-            )
-        } else {
-            (
-                json!([]),
-                json!(config::auto_activate_interval_minutes() * 60_000),
-                "5 小时窗口自动激活".into(),
-            )
-        };
+    let label = if config::auto_activate_trigger() == config::ACTIVATE_TRIGGER_CYCLE {
+        "5 小时窗口自动激活（周期对齐）"
+    } else {
+        "5 小时窗口自动激活"
+    };
     json!([{
         "id": TASK_ID,
         "label": label,
         "enabled": false,
-        "times": times,
-        "interval_ms": interval_ms,
-        "utc_offset_minutes": offset,
+        "times": [],
+        "interval_ms": config::auto_activate_interval_minutes() * 60_000,
+        "utc_offset_minutes": config::ACTIVATE_UTC_OFFSET_MINUTES,
         "checkin": false
     }])
 }
@@ -106,6 +98,28 @@ pub fn next_cycle_boundary_ms(now: i64, anchor: &str, offset_minutes: i32) -> i6
     // point such as 01:30 when the anchor is 10:30).
     let first = points.first().copied().unwrap_or(7 * 60);
     (day + 1) * 86_400_000 + i64::from(first) * 60_000 - offset_ms
+}
+
+/// Latest cycle boundary at or before `now`.
+pub fn previous_cycle_boundary_ms(now: i64, anchor: &str, offset_minutes: i32) -> i64 {
+    let mut points = cycle_minutes(anchor);
+    points.sort_unstable();
+    let offset_ms = i64::from(offset_minutes) * 60_000;
+    let local = now.saturating_add(offset_ms);
+    let day = local.div_euclid(86_400_000);
+    let minute_of_day = (local.rem_euclid(86_400_000) / 60_000) as u32;
+    for &point in points.iter().rev() {
+        if point <= minute_of_day {
+            return day * 86_400_000 + i64::from(point) * 60_000 - offset_ms;
+        }
+    }
+    let last = points.last().copied().unwrap_or(7 * 60);
+    (day - 1) * 86_400_000 + i64::from(last) * 60_000 - offset_ms
+}
+
+/// How long after a cycle point the host interval poll may still activate.
+fn cycle_grace_ms() -> i64 {
+    (config::auto_activate_interval_minutes() * 60_000).max(15 * 60_000)
 }
 
 /// 宿主 `tasks.categories`：维护类任务，不授予签到/领取权限。
@@ -163,6 +177,19 @@ pub fn run(params: &Value) -> Result<Value> {
     let Some(window) = usage::five_hour(&report) else {
         return Ok(sdk::tasks::result(true, "该账号没有 5 小时窗口，已跳过"));
     };
+    if config::auto_activate_trigger() == config::ACTIVATE_TRIGGER_CYCLE {
+        let anchor = config::auto_activate_cycle_anchor();
+        let offset = config::ACTIVATE_UTC_OFFSET_MINUTES;
+        let prev = previous_cycle_boundary_ms(now, &anchor, offset);
+        let next = next_cycle_boundary_ms(now, &anchor, offset);
+        let grace = cycle_grace_ms();
+        if now < prev || now >= prev.saturating_add(grace) {
+            return Ok(sdk::tasks::result(
+                true,
+                &format!("未到周期点（锚点 {anchor}），下次 {}", human(next)),
+            ));
+        }
+    }
     if window.exhausted() {
         let until = window
             .resets_at
@@ -398,6 +425,14 @@ mod tests {
         assert_eq!(
             next_cycle_boundary_ms(at_2205, "07:00", offset),
             (day + 1) * 86_400_000 + (2 * 60) * 60_000 - offset_ms
+        );
+        assert_eq!(
+            previous_cycle_boundary_ms(at_0705, "07:00", offset),
+            day * 86_400_000 + (7 * 60) * 60_000 - offset_ms
+        );
+        assert_eq!(
+            previous_cycle_boundary_ms(at_0205, "07:00", offset),
+            day * 86_400_000 + (2 * 60) * 60_000 - offset_ms
         );
     }
 }

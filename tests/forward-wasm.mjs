@@ -497,21 +497,26 @@ test("tasks.list declares the 5h activation task disabled by default", () => {
   assert.equal(task.enabled, false)
   assert.equal(task.interval_ms, 600000)
   assert.deepEqual(task.times, [])
+  assert.equal(task.label, "5 小时窗口自动激活")
   const c = run({method: "tasks.categories", params: {account: "acct"}})
   assert.equal(c.output.result["codex-5h-activate"], "maintenance")
 })
 
-test("tasks.list uses wall-clock cycle times when trigger is cycle", () => {
+test("tasks.list keeps interval schedule for cycle mode (times stay in settings)", () => {
   const r = run({
     method: "tasks.list",
     params: {account: "acct"},
-    settings: {autoActivateTrigger: "cycle", autoActivateCycleAnchor: "07:00"},
+    settings: {
+      autoActivateTrigger: "cycle",
+      autoActivateCycleAnchor: "07:00",
+      autoActivateIntervalMinutes: 10,
+    },
   })
   const task = r.output.result.find(t => t.id === "codex-5h-activate")
   assert.ok(task)
-  assert.equal(task.interval_ms, null)
-  assert.deepEqual(task.times, ["02:00", "07:00", "12:00", "17:00"])
-  assert.match(task.label, /02:00 \/ 07:00 \/ 12:00 \/ 17:00/)
+  assert.equal(task.interval_ms, 600000)
+  assert.deepEqual(task.times, [])
+  assert.equal(task.label, "5 小时窗口自动激活（周期对齐）")
 })
 
 test("provider.info puts derived slots on anchor option labels for effective value", () => {
@@ -534,6 +539,7 @@ test("provider.info puts derived slots on anchor option labels for effective val
   const half = anchor.options.find(o => o.value === "06:30")
   assert.equal(half.label, "06:30 → 01:30 / 06:30 / 11:30 / 16:30")
   assert.equal(String(anchor.label), "5 小时激活 · 周期锚点")
+  assert.match(anchor.description, /触发策略/)
   assert.match(anchor.description, /锚点−5h \/ 锚点 \/ \+5h \/ \+10h/)
   assert.doesNotMatch(anchor.description, /当前锚点/)
   const keys = fields.map(f => f.key)

@@ -37,9 +37,9 @@ fn login_methods() -> Value {
 
 fn metadata() -> Value {
     let mut schema = config::schema();
-    // Host caches settings_schema, but each anchor option's label is fixed for
-    // that value. "当前生效值" / the closed select both render option.label, so
-    // baking `06:30 → 01:30 / …` into labels updates with the selection.
+    // Host caches settings_schema at init and has no live `when` on fields, so
+    // cycle anchor stays in the schema; copy ties it to 触发策略=周期对齐.
+    // Option labels bake derived slots for "当前生效值".
     if let Some(fields) = schema["fields"].as_array_mut() {
         for field in fields {
             match field["key"].as_str() {

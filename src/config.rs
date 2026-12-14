@@ -92,7 +92,7 @@ pub fn schema() -> Value {
                 "label": format!("{}触发策略", ACTIVATE_GROUP_PREFIX),
                 "type": "select",
                 "default": ACTIVATE_TRIGGER_INTERVAL,
-                "description": "窗口可用：按间隔轮询。周期对齐：按锚点推算的本地时刻触发。",
+                "description": "窗口可用：按检查间隔轮询。周期对齐：按「周期锚点」推算本地时刻触发。",
                 "options": [
                     { "value": ACTIVATE_TRIGGER_INTERVAL, "label": "窗口可用" },
                     { "value": ACTIVATE_TRIGGER_CYCLE, "label": "周期对齐" }
@@ -103,7 +103,7 @@ pub fn schema() -> Value {
                 "label": format!("{}周期锚点", ACTIVATE_GROUP_PREFIX),
                 "type": "select",
                 "default": DEFAULT_ACTIVATE_CYCLE_ANCHOR,
-                "description": "本地锚点（UTC+8，半小时一档）。每日四档：锚点−5h / 锚点 / +5h / +10h（不含 +15h）。",
+                "description": "配合「触发策略 → 周期对齐」。UTC+8，半小时一档。每日四档：锚点−5h / 锚点 / +5h / +10h（不含 +15h）。选「窗口可用」时忽略此项。",
                 "options": cycle_anchor_options()
             },
             {
@@ -111,7 +111,7 @@ pub fn schema() -> Value {
                 "type": "number",
                 "label": format!("{}检查间隔", ACTIVATE_GROUP_PREFIX),
                 "minimum": 5, "maximum": 120, "default": 10,
-                "description": "轮询间隔（分钟）。同一窗口内不重复激活；检查不消耗额度。"
+                "description": "宿主检查间隔（分钟）。窗口可用时用于空闲探测；周期对齐时用于锚点后的轮询。检查不消耗额度。"
             }
         ]
     })
