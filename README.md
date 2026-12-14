@@ -16,6 +16,7 @@ Provider id：`halo-codex`。许可证：AGPL-3.0-only。
 | 用量 | 订阅窗口（`/wham/usage` + `/subscriptions`）；额外点数可在窗口用尽后兜底 |
 | 图片 | `gpt-image-2` / `gpt-image-1.5` → `/codex/images/generations\|edits` |
 | 设置 | 转发方式、clientVersion、originator、默认推理强度 |
+| 自动激活 | 5 小时窗口到期后自动发最小请求激活下一窗口（定时任务，默认关） |
 | 错误 | classify / retry.decision：鉴权失效、额度/限流、内容策略 |
 
 ## 断流续写
@@ -59,7 +60,7 @@ git push origin "v$VERSION"
 
 ## 版本摘要
 
-- **0.2.14**：默认 `clientVersion` 跟到当前主流 Codex CLI `0.177.4`（与 `~/.codex/models_cache.json` / npm `@openai/codex` 对齐）；设置里仍可手动覆盖。冒烟 UA 同步该版本。
+- **[0.2.14](docs/releases/0.2.14.md)**：默认 `clientVersion` 跟到 Codex CLI `0.177.4`；新增「5 小时窗口自动激活」定时任务（默认关闭），窗口可用时发一次最小请求激活并记录到期时间；`usage.query` 追加只读 `activation` 字段。
 - **[0.2.13](docs/releases/0.2.13.md)**：参考 halo-cursor 的断流续写，支持最多 5 次恢复、跨帧去重、退避和无进展检测。
 
 - **0.2.12（随 0.2.13 交付）**：统一失效凭据处理，对明确的认证拒绝限制重试次数。增加 WASM 集成回归、实际路由核对和单连接时长验收。
