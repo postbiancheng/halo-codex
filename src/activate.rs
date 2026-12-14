@@ -30,15 +30,82 @@ const RETRY_MS: i64 = 5 * 60_000;
 
 /// 宿主 `tasks.list`：申报定时任务，默认关闭。
 pub fn tasks_list() -> Value {
+    let offset = config::ACTIVATE_UTC_OFFSET_MINUTES;
+    let anchor = config::auto_activate_cycle_anchor();
+    let points = cycle_times(&anchor);
+    let (times, interval_ms, label) =
+        if config::auto_activate_trigger() == config::ACTIVATE_TRIGGER_CYCLE {
+            (
+                Value::Array(points.iter().cloned().map(Value::String).collect()),
+                Value::Null,
+                format!("5 小时窗口自动激活（{}）", cycle_times_label(&points)),
+            )
+        } else {
+            (
+                json!([]),
+                json!(config::auto_activate_interval_minutes() * 60_000),
+                "5 小时窗口自动激活".into(),
+            )
+        };
     json!([{
         "id": TASK_ID,
-        "label": "5 小时窗口自动激活",
+        "label": label,
         "enabled": false,
-        "times": [],
-        "interval_ms": config::auto_activate_interval_minutes() * 60_000,
-        "utc_offset_minutes": 480,
+        "times": times,
+        "interval_ms": interval_ms,
+        "utc_offset_minutes": offset,
         "checkin": false
     }])
+}
+
+/// Wall-clock slots from the anchor every 5 hours, plus the point exactly
+/// 5 hours *before* the anchor so the anchor itself can always open a fresh
+/// window. The last +15h slot (e.g. 22:00 for a 07:00 anchor) is omitted so
+/// the overnight gap absorbs the 24%5 remainder and the next day stays aligned.
+/// Example: `07:00` → `02:00`, `07:00`, `12:00`, `17:00` (no `22:00` / `03:00`).
+pub fn cycle_times(anchor: &str) -> Vec<String> {
+    let mut minutes = cycle_minutes(anchor);
+    minutes.sort_unstable();
+    minutes
+        .into_iter()
+        .map(|total| format!("{:02}:{:02}", total / 60, total % 60))
+        .collect()
+}
+
+/// Join cycle points for settings / task labels, e.g. `02:00 / 07:00 / 12:00 / 17:00`.
+pub fn cycle_times_label(times: &[String]) -> String {
+    times.join(" / ")
+}
+
+/// Four local minute-of-day points: `anchor−5h` and `anchor + 0/5/10h`.
+fn cycle_minutes(anchor: &str) -> Vec<u32> {
+    let start = config::parse_hhmm(anchor)
+        .map(|(h, m)| h * 60 + m)
+        .unwrap_or(7 * 60);
+    let day = 24 * 60;
+    let pre = (start + day - 5 * 60) % day;
+    let mut minutes: Vec<u32> = (0..3).map(|step| (start + step * 5 * 60) % day).collect();
+    minutes.push(pre);
+    minutes
+}
+
+/// Next cycle boundary strictly after `now`, in epoch milliseconds (UTC).
+pub fn next_cycle_boundary_ms(now: i64, anchor: &str, offset_minutes: i32) -> i64 {
+    let mut points = cycle_minutes(anchor);
+    points.sort_unstable();
+    let offset_ms = i64::from(offset_minutes) * 60_000;
+    let local = now.saturating_add(offset_ms);
+    let day = local.div_euclid(86_400_000);
+    let minute_of_day = (local.rem_euclid(86_400_000) / 60_000) as u32;
+    for &point in &points {
+        if point > minute_of_day {
+            return day * 86_400_000 + i64::from(point) * 60_000 - offset_ms;
+        }
+    }
+    // Past the last slot today → earliest slot tomorrow (may be a post-midnight
+    // point such as 01:30 when the anchor is 10:30).
+    let first = points.first().copied().unwrap_or(7 * 60);
+    (day + 1) * 86_400_000 + i64::from(first) * 60_000 - offset_ms
 }
 
 /// 宿主 `tasks.categories`：维护类任务，不授予签到/领取权限。
@@ -122,7 +189,7 @@ pub fn run(params: &Value) -> Result<Value> {
     if token.is_empty() || account.is_empty() {
         return Err(client::login_required());
     }
-    let model = config::auto_activate_model().unwrap_or_else(models::default_chat_model);
+    let model = models::resolve_activate_model();
     let max_tokens = config::auto_activate_max_tokens();
     let mut attempt = activation_request(&token, &account, &model, max_tokens);
     if matches!(attempt, Err(ref error) if error.status == Some(401)) {
@@ -158,7 +225,16 @@ pub fn run(params: &Value) -> Result<Value> {
         ));
     }
 
-    let until = now + WINDOW_MS;
+    let trigger = config::auto_activate_trigger();
+    let until = if trigger == config::ACTIVATE_TRIGGER_CYCLE {
+        next_cycle_boundary_ms(
+            now,
+            &config::auto_activate_cycle_anchor(),
+            config::ACTIVATE_UTC_OFFSET_MINUTES,
+        )
+    } else {
+        now + WINDOW_MS
+    };
     let saved = record(
         &snapshot,
         json!({
@@ -167,11 +243,20 @@ pub fn run(params: &Value) -> Result<Value> {
             "activatedAt": now,
             "activatedWindowResetsAt": window.resets_at,
             "model": model.clone(),
+            "trigger": trigger,
             "usedPercentBefore": window.used_percent
         }),
     )
     .unwrap_or(false);
-    let mut message = format!("已激活下一个 5 小时窗口，到期 {}", human(until));
+    let mut message = if trigger == config::ACTIVATE_TRIGGER_CYCLE {
+        format!(
+            "已按周期点激活（锚点 {}），下次可激活 {}",
+            config::auto_activate_cycle_anchor(),
+            human(until)
+        )
+    } else {
+        format!("已激活下一个 5 小时窗口，到期 {}", human(until))
+    };
     if !saved {
         message.push_str("；台账已被并发更新，以最新状态为准");
     }
@@ -243,6 +328,64 @@ fn human(at: i64) -> String {
         rest / 3600,
         (rest % 3600) / 60
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cycle_times_include_pre_anchor_skip_late_slot() {
+        assert_eq!(
+            cycle_times("07:00"),
+            vec![
+                "02:00".to_string(),
+                "07:00".to_string(),
+                "12:00".to_string(),
+                "17:00".to_string()
+            ]
+        );
+        // No +15h (20:30); 05:30 is the pre-anchor that protects 10:30.
+        assert_eq!(
+            cycle_times("10:30"),
+            vec![
+                "05:30".to_string(),
+                "10:30".to_string(),
+                "15:30".to_string(),
+                "20:30".to_string()
+            ]
+        );
+    }
+
+    #[test]
+    fn next_cycle_boundary_aligns_to_wall_clock() {
+        let offset = 480;
+        let day = 20_000_i64;
+        let offset_ms = i64::from(offset) * 60_000;
+        let at_0705 = day * 86_400_000 + (7 * 60 + 5) * 60_000 - offset_ms;
+        assert_eq!(
+            next_cycle_boundary_ms(at_0705, "07:00", offset),
+            day * 86_400_000 + (12 * 60) * 60_000 - offset_ms
+        );
+        // After 17:00 → next day's 02:00 (overnight gap absorbs the remainder).
+        let at_1705 = day * 86_400_000 + (17 * 60 + 5) * 60_000 - offset_ms;
+        assert_eq!(
+            next_cycle_boundary_ms(at_1705, "07:00", offset),
+            (day + 1) * 86_400_000 + (2 * 60) * 60_000 - offset_ms
+        );
+        // 02:00 activation expires at 07:00 so the anchor can reset.
+        let at_0205 = day * 86_400_000 + (2 * 60 + 5) * 60_000 - offset_ms;
+        assert_eq!(
+            next_cycle_boundary_ms(at_0205, "07:00", offset),
+            day * 86_400_000 + (7 * 60) * 60_000 - offset_ms
+        );
+        // 22:00 is not a slot; next is still 02:00.
+        let at_2205 = day * 86_400_000 + (22 * 60 + 5) * 60_000 - offset_ms;
+        assert_eq!(
+            next_cycle_boundary_ms(at_2205, "07:00", offset),
+            (day + 1) * 86_400_000 + (2 * 60) * 60_000 - offset_ms
+        );
+    }
 }
 
 /// Howard Hinnant 的 civil-from-days，避免为一个展示字符串引入格式化特性。

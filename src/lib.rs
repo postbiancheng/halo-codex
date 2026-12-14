@@ -36,6 +36,39 @@ fn login_methods() -> Value {
 }
 
 fn metadata() -> Value {
+    let mut schema = config::schema();
+    // Host caches settings_schema, but each anchor option's label is fixed for
+    // that value. "当前生效值" / the closed select both render option.label, so
+    // baking `06:30 → 01:30 / …` into labels updates with the selection.
+    if let Some(fields) = schema["fields"].as_array_mut() {
+        for field in fields {
+            match field["key"].as_str() {
+                Some("autoActivateModel") => {
+                    field["options"] = models::activate_model_options();
+                }
+                Some("autoActivateCycleAnchor") => {
+                    if let Some(options) = field["options"].as_array_mut() {
+                        for option in options {
+                            let Some(value) = option["value"].as_str().map(str::to_string) else {
+                                continue;
+                            };
+                            let summary =
+                                activate::cycle_times_label(&activate::cycle_times(&value));
+                            option["label"] = json!(format!("{value} → {summary}"));
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    let activate_blurb = if config::auto_activate_trigger() == config::ACTIVATE_TRIGGER_CYCLE {
+        let anchor = config::auto_activate_cycle_anchor();
+        let cycle_label = activate::cycle_times_label(&activate::cycle_times(&anchor));
+        format!("5 小时窗口自动激活（周期对齐 {cycle_label}），默认关闭。")
+    } else {
+        "5 小时窗口自动激活（窗口可用时），默认关闭。".into()
+    };
     let meta = json!({
         "id": PROVIDER, "label": "Halo Codex", "order": 46,
         "capabilities": {"chat": true, "stateful": true, "supports_default_model": false,
@@ -49,9 +82,9 @@ fn metadata() -> Value {
             "expiry": ["expiresAt", "tokenExpiresAt"]
         },
         "checkin": { "daily": false, "modes": [], "growth": false,
-            "description": "5 小时窗口自动激活：窗口可用时发一次最小请求开始计时，默认关闭。" },
+            "description": activate_blurb },
         "default_models": models::fallback(),
-        "settings_schema": config::schema(),
+        "settings_schema": schema,
         "settings_group": { "label": "Halo Codex" }
     });
     sdk::error_rules::attach(meta, vec![], vec![])

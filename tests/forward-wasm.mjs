@@ -485,7 +485,7 @@ const usageNo5h = () => ({status: 200, body: {
   plan_type: "plus",
   rate_limit: {allowed: true, secondary_window: {used_percent: 10, limit_window_seconds: 604800}}
 }})
-const activationSettings = {autoActivateMaxOutput: 16, autoActivateIntervalMinutes: 10}
+const activationSettings = {autoActivateIntervalMinutes: 10}
 const taskRun = (ledger = null, extra = {}) => run({method: "tasks.run",
   params: {task: "codex-5h-activate", account: "acct", scheduled_at: now, manual: true},
   ledger, settings: activationSettings, ...extra})
@@ -496,8 +496,55 @@ test("tasks.list declares the 5h activation task disabled by default", () => {
   assert.ok(task)
   assert.equal(task.enabled, false)
   assert.equal(task.interval_ms, 600000)
+  assert.deepEqual(task.times, [])
   const c = run({method: "tasks.categories", params: {account: "acct"}})
   assert.equal(c.output.result["codex-5h-activate"], "maintenance")
+})
+
+test("tasks.list uses wall-clock cycle times when trigger is cycle", () => {
+  const r = run({
+    method: "tasks.list",
+    params: {account: "acct"},
+    settings: {autoActivateTrigger: "cycle", autoActivateCycleAnchor: "07:00"},
+  })
+  const task = r.output.result.find(t => t.id === "codex-5h-activate")
+  assert.ok(task)
+  assert.equal(task.interval_ms, null)
+  assert.deepEqual(task.times, ["02:00", "07:00", "12:00", "17:00"])
+  assert.match(task.label, /02:00 \/ 07:00 \/ 12:00 \/ 17:00/)
+})
+
+test("provider.info puts derived slots on anchor option labels for effective value", () => {
+  const r = run({
+    method: "provider.info",
+    params: {},
+    settings: {autoActivateTrigger: "cycle", autoActivateCycleAnchor: "08:00"},
+  })
+  const fields = r.output.result.settings_schema.fields
+  assert.equal(fields.some(f => f.key === "autoActivateCycleTimes"), false)
+  const model = fields.find(f => f.key === "autoActivateModel")
+  const anchor = fields.find(f => f.key === "autoActivateCycleAnchor")
+  assert.match(String(model.label), /^5 小时激活/)
+  assert.equal(anchor.type, "select")
+  assert.equal(anchor.options.length, 48)
+  const eight = anchor.options.find(o => o.value === "08:00")
+  assert.ok(eight)
+  assert.equal(eight.value, "08:00")
+  assert.equal(eight.label, "08:00 → 03:00 / 08:00 / 13:00 / 18:00")
+  const half = anchor.options.find(o => o.value === "06:30")
+  assert.equal(half.label, "06:30 → 01:30 / 06:30 / 11:30 / 16:30")
+  assert.equal(String(anchor.label), "5 小时激活 · 周期锚点")
+  assert.match(anchor.description, /锚点−5h \/ 锚点 \/ \+5h \/ \+10h/)
+  assert.doesNotMatch(anchor.description, /当前锚点/)
+  const keys = fields.map(f => f.key)
+  const start = keys.indexOf("autoActivateModel")
+  assert.deepEqual(keys.slice(start), [
+    "autoActivateModel",
+    "autoActivateTrigger",
+    "autoActivateCycleAnchor",
+    "autoActivateIntervalMinutes",
+  ])
+  assert.match(r.output.result.checkin.description, /03:00 \/ 08:00 \/ 13:00 \/ 18:00/)
 })
 
 test("tasks.run skips accounts without a 5h window without spending", () => {

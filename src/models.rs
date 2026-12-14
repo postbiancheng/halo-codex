@@ -6,6 +6,7 @@ use agent2api_wasm_sdk::{
     state::{self, Scope},
     Error, Result, Value,
 };
+use std::collections::BTreeSet;
 
 const KEY: &str = "model-catalog";
 const TTL: i64 = 600_000;
@@ -22,6 +23,120 @@ pub fn fallback() -> Value {
         .collect();
     models.extend(images::catalog_rows());
     Value::Array(models)
+}
+
+/// Activation picker options: auto (lowest cost) first, then catalog chat models
+/// sorted cheapest → most expensive.
+pub fn activate_model_options() -> Value {
+    let mut options = vec![json!({
+        "value": config::ACTIVATE_MODEL_AUTO,
+        "label": "自动（低消耗优先）"
+    })];
+    options.extend(
+        activate_model_ids()
+            .into_iter()
+            .map(|id| json!({ "value": id, "label": id })),
+    );
+    Value::Array(options)
+}
+
+/// Resolve the configured activation model. `auto` (default) picks the cheapest
+/// chat model from the live catalog using the family cost ladder.
+pub fn resolve_activate_model() -> String {
+    let preferred = sdk::settings::get("autoActivateModel")
+        .ok()
+        .and_then(|value| value.as_str().map(|text| text.trim().to_string()))
+        .unwrap_or_default();
+    let ids = activate_model_ids();
+    if preferred.is_empty() || preferred == config::ACTIVATE_MODEL_AUTO {
+        return lowest_cost_model(&ids);
+    }
+    if ids.iter().any(|id| id == &preferred) {
+        preferred
+    } else {
+        lowest_cost_model(&ids)
+    }
+}
+
+fn activate_model_ids() -> Vec<String> {
+    let mut seen = BTreeSet::new();
+    let mut ids = Vec::new();
+    let mut push = |id: &str| {
+        let id = id.trim();
+        if id.is_empty()
+            || id.len() > 64
+            || id == config::ACTIVATE_MODEL_AUTO
+            || !seen.insert(id.to_string())
+        {
+            return;
+        }
+        ids.push(id.to_string());
+    };
+
+    if let Ok(account) = sdk::account() {
+        if let Some(catalog) = cached_for(&account["secret"]) {
+            collect_chat_ids(&catalog, &mut push);
+        }
+    }
+    if let Ok(cached) = sdk::catalog::cached() {
+        if cached["models"].is_array() {
+            collect_chat_ids(&cached, &mut push);
+        }
+    }
+    for (id, _, _) in FALLBACK {
+        push(id);
+    }
+    drop(push);
+    if ids.is_empty() {
+        ids.push(config::DEFAULT_ACTIVATE_MODEL.to_string());
+    }
+    ids.sort_by_key(|id| activation_cost_key(id));
+    ids
+}
+
+fn lowest_cost_model(ids: &[String]) -> String {
+    ids.iter()
+        .min_by_key(|id| activation_cost_key(id))
+        .cloned()
+        .unwrap_or_else(|| config::DEFAULT_ACTIVATE_MODEL.to_string())
+}
+
+/// Heuristic cost ladder for a minimal activation ping. Codex catalog has no
+/// prices; this mirrors observed host pricing: luna < terra < sol < astra.
+fn activation_cost_key(id: &str) -> (i32, String) {
+    let lower = id.to_ascii_lowercase();
+    let rank = match lower.as_str() {
+        "gpt-6-luna" => 10,
+        "gpt-5.6-luna" => 20,
+        id if id.contains("luna") => 30,
+        "gpt-6.1-terra" => 40,
+        id if id.contains("terra") => 50,
+        "gpt-6-sol" | "gpt-6.1-sol" | "gpt-6.2-sol" => 60,
+        id if id.contains("sol") => 70,
+        "gpt-6.2-astra" | "gpt-6.3-astra" => 80,
+        "gpt-6-astra" => 90,
+        id if id.contains("astra") => 85,
+        _ => 500,
+    };
+    (rank, lower)
+}
+
+fn collect_chat_ids(catalog: &Value, push: &mut dyn FnMut(&str)) {
+    let Some(rows) = catalog["models"].as_array() else {
+        return;
+    };
+    for row in rows {
+        if row["kind"].as_str() == Some("image") {
+            continue;
+        }
+        if let Some(id) = row["id"]
+            .as_str()
+            .map(str::trim)
+            .filter(|id| !id.is_empty())
+        {
+            push(id);
+        }
+    }
 }
 
 fn with_image_models(mut models: Vec<Value>) -> Vec<Value> {
@@ -117,28 +232,6 @@ fn ensure_images(mut catalog: Value) -> Value {
     let models = catalog["models"].as_array().cloned().unwrap_or_default();
     catalog["models"] = Value::Array(with_image_models(models));
     catalog
-}
-
-/// First chat model id from the current catalog, falling back to the built-in
-/// default. Used by the 5-hour activation task when no model is configured.
-pub fn default_chat_model() -> String {
-    let document = sdk::account()
-        .ok()
-        .and_then(|account| cached_for(&account["secret"]))
-        .or_else(|| {
-            sdk::catalog::cached()
-                .ok()
-                .filter(|value| value["models"].is_array())
-        })
-        .unwrap_or_else(|| catalog(fallback(), false, 0));
-    document["models"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .find(|row| row["kind"].as_str() != Some("image"))
-        .and_then(|row| row["id"].as_str())
-        .unwrap_or("gpt-6-luna")
-        .to_string()
 }
 
 pub fn list(params: &Value) -> Result<Value> {
@@ -529,6 +622,34 @@ pub fn reasoning_patch(params: &Value) -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn activate_options_default_to_auto_and_rank_lowest_cost_first() {
+        let options = activate_model_options();
+        let rows = options.as_array().unwrap();
+        assert_eq!(rows[0]["value"], config::ACTIVATE_MODEL_AUTO);
+        assert_eq!(rows[0]["label"], "自动（低消耗优先）");
+        let ids: Vec<&str> = rows
+            .iter()
+            .skip(1)
+            .filter_map(|row| row["value"].as_str())
+            .collect();
+        assert_eq!(ids[0], "gpt-6-luna");
+        assert!(ids.contains(&"gpt-6.2-sol"));
+        assert!(ids.contains(&"gpt-6.2-astra"));
+        assert!(!ids.iter().any(|id| id.contains("image")));
+        assert!(activation_cost_key("gpt-6-luna") < activation_cost_key("gpt-6.3-astra"));
+        assert!(activation_cost_key("gpt-6.2-sol") < activation_cost_key("gpt-6-astra"));
+        assert_eq!(resolve_activate_model(), "gpt-6-luna");
+        assert_eq!(
+            lowest_cost_model(&[
+                "gpt-6.3-astra".into(),
+                "gpt-6-luna".into(),
+                "gpt-6.2-sol".into()
+            ]),
+            "gpt-6-luna"
+        );
+    }
 
     #[test]
     fn parses_codex_catalog() {
